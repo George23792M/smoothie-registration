@@ -1,43 +1,73 @@
-from typing import Annotated, Optional
+﻿"""Pydantic customer registration schemas."""
+
 from datetime import date
-from pydantic import BaseModel, EmailStr, Field, StringConstraints, BeforeValidator
+from typing import Optional
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, EmailStr, Field
+from typing_extensions import Annotated
+
 from app.schemas.preference_schema import CustomerPreferencesSchema
 
-# Sanitization function for string
-def sanitize_string(value: Optional[str]) -> Optional[str]:
+
+def sanitize_string(value: object) -> Optional[str]:
+    """Normalize required non-empty strings"""
     if value is None:
         return None
-    cleaned = str(value).strip()
-    
-    if not cleaned or cleaned.lower() == "string":
-        return None
+    cleaned = sanitize_optional_string(value)
+    if not cleaned:
+        raise ValueError("Field cannot be empty")
     return cleaned
 
-#Clean mandatory string fields
-CleanStr = Annotated[Optional[str], BeforeValidator(sanitize_string), StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 
-#Clean optional string fields
-OptionalCleanStr = Annotated[Optional[CleanStr], BeforeValidator(sanitize_string)]
+def sanitize_optional_string(value: object) -> Optional[str]:
+    """Normalize optional string input; return None for blank/placeholder/None."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Input should be a valid string")
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "string":
+        return None
+    if len(cleaned) > 100:
+        raise ValueError("String should have at most 100 characters")
+    return cleaned
+
+
+CleanStr = Annotated[str, BeforeValidator(sanitize_optional_string)]
+OptionalCleanStr = Annotated[Optional[str], BeforeValidator(sanitize_optional_string)]
+
 
 class CustomerRegistrationSchema(BaseModel):
-    first_name: CleanStr = Field(default=None)
-    last_name: CleanStr = Field(default=None)
+    """Validated customer registration request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    first_name: CleanStr = Field(...)
+    last_name: CleanStr = Field(...)
     middle_name: OptionalCleanStr = Field(default=None)
     preferred_name: OptionalCleanStr = Field(default=None)
     email: EmailStr = Field(..., max_length=255)
     plan_name: CleanStr = Field(default="Standard Smoothie Plan")
-    start_date: Optional[date] = Field(default=None, description="The start date of the subscription")
-    end_date: Optional[date] = Field(default=None, description="The end date of the subscription")
-    preferences: CustomerPreferencesSchema = Field(default_factory=CustomerPreferencesSchema)
-        
+    start_date: Optional[date] = Field(default=None)
+    end_date: Optional[date] = Field(default=None)
+    preferences: CustomerPreferencesSchema = Field(
+        default_factory=CustomerPreferencesSchema
+    )
+
+
 class RegistrationResponseData(BaseModel):
+    """Identifiers returned after registration."""
+
     customer_id: str
     subscription_id: str
     subscription_status: str
     preference_id: str
-    
+
+
 class ApiResponse(BaseModel):
+    """Common API response envelope."""
+
     status: str
     message: str
     data: Optional[RegistrationResponseData] = None
-    errors: Optional[dict] = None    
+    errors: Optional[dict] = None

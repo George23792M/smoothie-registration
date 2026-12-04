@@ -1,26 +1,34 @@
-# Knowledge base
+Last scan: 2026-12-04
+Commit: cc3f187526f7351a1b5deb1901bf2419e26154bf
 
-- Last scan: 2026-11-03
-- Commit: `71c142ee81859c8d342f4ddf4caa3e72c2a06f30`
-- Scanned areas: application startup and routes, request/response schemas, registration service and retry behavior, repository, transaction manager, relevant ORM models, exception mapping.
-- KB scope: focused scan of API request flow and customer registration; this is not a full project inventory.
+# Knowledge base
 
 ## Contents
 
 - [Overview](overview.md)
 - [Architecture](architecture.md)
 - [Design patterns](design-patterns.md)
+- [Engineering problems](engineering-problems.md)
 - [Infrastructure](infrastructure.md)
 - [Database](database.md)
 - [Exception handling component](components/exception-handling.md)
 - [Learnings](learnings.md)
 
+## Scanned areas
+
+- Target repository only: `D:\llm-projects\smoothie-registration`.
+- Registration route, Pydantic schemas, customer service, repository, ORM models, cache, relevant tests, and in-repository database evidence.
+- Index and existing KB reconciled against current source and git HEAD.
+- Design Intelligence run: 0 candidate findings.
+
 ## Known gaps
 
-- The working tree has an existing modification to `app/smoothie-ai-generator.code-workspace`; this scan did not change it.
-- Deployment and CI were not examined.
-- No tests targeting the registered HTTP exception handlers were found in the scanned test search; broader test coverage was not assessed.
-- The registration request schema allows some values that corresponding ORM columns disallow; see the architecture page.
+- No migration directory or migration file is present in the target repository. Migration revision/DDL evidence from other repositories was not inspected and must not be inferred.
+- Existing source does not provide a canonical mapping table; _derive_flags currently maps server codes to booleans directly in app/services.py.
+- Pydantic currently bidirectionally synchronizes allergy labels and booleans; no test proves removal or server-code-only derivation.
+- The cache is process-local and may differ across workers.
+- Deployment, CI, and exact database migration coordination were not fully examined.
+- Full pytest collection status is environment-dependent and was not rerun in this refresh.
 
-Sources: `main.py`, `app/routes.py`, `app/exception_handler.py`, `app/services.py`, `app/repositories.py`, `app/database.py`, `app/exceptions/`, `app/schemas/`, `app/models/`, `tests/services/test_customer_service.py`
-Verified: 2026-11-03
+Sources: app/routes.py, app/services.py, app/repositories.py, app/models/allergen.py, app/models/preference.py, app/schemas/preference_schema.py, app/schemas/customer_schema.py, tests/
+Verified: 2026-12-04

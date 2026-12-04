@@ -1,0 +1,227 @@
+﻿plan:
+  id: 20261119-add-allergies-calorie-target
+  title: Add allergies and calorie_target to smoothie registration POST API
+  goal: Accept optional allergies and calorie_target on POST /api/v1/customers/register (nested under preferences), validate them strictly, persist them in customer_preferences, and document the contract. Requires a cross-repo schema migration in db-migration that must be applied before the app deploy.
+  created: 2026-11-19
+  status: draft
+  context:
+    language: python
+    frameworks: [fastapi, pydantic2, sqlalchemy2, loguru, tenacity]
+    standards: [python, fastapi]
+    build_command: null   # no build step; deps in requirements.txt (pyproject.toml has empty dependencies)
+    test_command: ".venv\\Scripts\\python.exe -m pytest tests -v"   # use python -m so repo root is on sys.path (tests/ has no __init__.py)
+    conventions:
+      - "flat layout: main.py, app/routes.py, app/services.py, app/repositories.py, app/database.py"
+      - "schemas in app/schemas/, ORM models in app/models/, exceptions in app/exceptions/, settings in app/config/"
+      - "tests in tests/<area>/ with __init__.py (existing: tests/services/test_customer_service.py, mock-based pytest)"
+      - "deps pinned in requirements.txt (uv-compiled); test deps appended at the bottom"
+      - "DB migrations live in a SEPARATE repo: D:/llm-projects/db-migration (Alembic, raw SQL in alembic/sql/, head revision 3fa985e2456d)"
+      - "Verified current request: first_name, last_name, middle_name, preferred_name, email, plan_name, start_date, end_date, preferences{profile_name, days, max_calories, nut_free, gluten_free, dairy_free, soy_free}"
+  assumptions:
+    - "allergies and calorie_target are OPTIONAL and nested under preferences (CustomerPreferencesSchema), keeping existing payloads valid (backward compatible)."
+    - "allergies = bounded list of normalised strings (strip, lowercase, collapse whitespace, de-duplicate); max 10 items, each 1-50 chars, letters/spaces/hyphens/apostrophes only; default empty list."
+    - "calorie_target = NEW optional int (daily target), separate from max_calories (per-smoothie cap used downstream); provisional range 500-6000; default None."
+    - "allergies and the four *_free booleans are stored independently; no automatic cross-derivation or precedence logic in this change."
+    - "Storage = new columns on customer_preferences: allergies TEXT[] NOT NULL DEFAULT '{}', calorie_target INT NULL with CHECK range. No normalised allergy table."
+    - "Migration home = db-migration repo (new Alembic revision after 3fa985e2456d with up and down SQL); never edit applied migrations."
+    - "Response body is unchanged (allergies/calorie_target are not echoed); route.py and services.py need no change (model_dump pass-through)."
+    - "Global extra-field behaviour (unknown fields silently ignored) is NOT changed by this plan."
+    - "Not verified in this run: whether importing app.routes opens a DB connection at import (tests patch the service); app/database.py and main.py not read; existing tests' pass/fail status (pytest cache shows an earlier failure)."
+  risks:
+    - "Deploy ordering: if the app ships before the migration, every registration INSERT fails with 500 (unknown columns). Migration MUST be applied first; rollback of migration only after app rollback."
+    - "Allergies are health data (privacy, OWASP A02/A09): must never appear in logs, error messages, or validation error echoes beyond what FastAPI returns to the caller; routes.py already logs email at DEBUG."
+    - "Pydantic 422/400 error payloads echo the rejected input; confirm app/exception_handler.py does not log the raw body."
+    - "ORM/DDL drift already exists (cre_ts/updt_ts String vs TIMESTAMPTZ, start/end_date nullability, is_active DB-only); new columns must match the SQL exactly and not widen drift."
+    - "Calorie range inconsistency across services (this app max_calories 100-3000; postgres-mcp 1-10000) - calorie_target range choice may need alignment."
+    - "Downstream consumers (postgres-mcp get_customer_profile, smoothie-email-subscription-service, smoothie-ai-generator) read the shared DB; new columns are invisible to them until updated (out of scope)."
+    - "Repository whitelist silently drops new keys if _extract_customer_preferences is not updated (data loss without error)."
+  tasks:
+    - id: T1
+      title: "[CROSS-REPO: db-migration] Add up/down SQL for allergies and calorie_target"
+      description: "In D:/llm-projects/db-migration add idempotent up SQL (ADD COLUMN IF NOT EXISTS allergies TEXT[] NOT NULL DEFAULT '{}', calorie_target INT NULL, named CHECK on calorie_target range) and a matching down SQL."
+      depends_on: []
+      status: pending
+      files:
+        - path: D:/llm-projects/db-migration/alembic/sql/V003__add_allergies_calorie_target_up.sql
+          action: create
+          purpose: Forward DDL on customer_preferences (parent folder verified).
+        - path: D:/llm-projects/db-migration/alembic/sql/V003__add_allergies_calorie_target_down.sql
+          action: create
+          purpose: Reverse DDL (DROP CONSTRAINT/COLUMN IF EXISTS).
+      acceptance_criteria:
+        - Up SQL is re-runnable (IF NOT EXISTS) and leaves existing rows with allergies='{}' and calorie_target NULL.
+        - Down SQL removes exactly the columns/constraint added by up SQL.
+        - Constraint range equals the schema range chosen in T3.
+      security_notes:
+        - "A03/A05: static DDL only, no interpolated values; migration runs with the migration role, not the app role."
+      test_scenarios:
+        - name: "up then down then up on a scratch Postgres"
+          type: integration
+          expected: "succeeds, columns present after final up"
+        - name: "insert with calorie_target out of range"
+          type: integration
+          expected: "CHECK violation"
+    - id: T2
+      title: "[CROSS-REPO: db-migration] Add Alembic revision chained to 3fa985e2456d"
+      description: "Generate a new revision (alembic revision -m add_allergies_calorie_target) with down_revision 3fa985e2456d; upgrade() and downgrade() execute the T1 SQL files (follow the existing pattern that reads ../sql/*.sql, but implement downgrade instead of pass)."
+      depends_on: [T1]
+      status: pending
+      files:
+        - path: D:/llm-projects/db-migration/alembic/versions/<generated_rev>_add_allergies_calorie_target.py
+          action: create
+          purpose: Alembic revision; filename uses the revision id produced by alembic (not yet known).
+          symbols: [upgrade, downgrade]
+      acceptance_criteria:
+        - "alembic heads shows a single head and its down_revision is 3fa985e2456d."
+        - Applied revisions (0f2b2c3f7ff5, 00484a8120a9, 3fa985e2456d) are untouched.
+        - downgrade() is functional, not a no-op.
+      test_scenarios:
+        - name: "alembic upgrade head then downgrade -1 on scratch DB"
+          type: integration
+          expected: "both succeed"
+    - id: T3
+      title: Add allergies and calorie_target to CustomerPreferencesSchema
+      description: "Add optional fields with defaults, Field(description, examples) and small documented validators/helpers (each <=30 lines) that normalise and bound allergies; constrain calorie_target with ge/le."
+      depends_on: []
+      status: pending
+      files:
+        - path: app/schemas/preference_schema.py
+          action: edit
+          purpose: New fields and allergy normalisation/validation.
+          symbols: [CustomerPreferencesSchema, normalise_allergies, AllergyStr]
+      acceptance_criteria:
+        - Payload without the new fields still validates; allergies defaults to [] and calorie_target to None.
+        - "Allergies are lowercased, trimmed, whitespace-collapsed, de-duplicated; >10 items, items >50 chars, empty/blank items, or non-allowed characters are rejected with a validation error."
+        - calorie_target outside the range, non-integer or boolean-like input is rejected.
+      security_notes:
+        - "A03/A04: bounded list length and item length (DoS), character allow-list (injection/stored-XSS downstream), reject non-str items; no free-form long text."
+        - "A02: health data - validators must not log values."
+      test_scenarios:
+        - name: "omitted fields use defaults"
+          type: unit
+          expected: "[] and None"
+        - name: "normalisation and de-dup (\"  Peanuts \", \"PEANUTS\")"
+          type: unit
+          expected: "[\"peanuts\"]"
+        - name: "oversized list (11+) / oversized item (>50) / 1MB string"
+          type: security
+          expected: "validation error"
+        - name: "malicious items (\"'; DROP TABLE customers;--\", \"<script>\", null byte, unicode control chars, nested lists, dict, int)"
+          type: security
+          expected: "validation error"
+        - name: "calorie_target boundaries (below min, above max, \"abc\", 1500.5, true, null)"
+          type: unit
+          expected: "errors except valid ints and null"
+    - id: T4
+      title: Add columns to CustomerPreference ORM model
+      description: Add allergies (postgresql ARRAY(String), nullable=False, default=list, server_default '{}') and calorie_target (Integer, nullable=True) matching T1 DDL exactly.
+      depends_on: [T1]
+      status: pending
+      files:
+        - path: app/models/preference.py
+          action: edit
+          purpose: Map the new columns.
+          symbols: [CustomerPreference.allergies, CustomerPreference.calorie_target]
+      acceptance_criteria:
+        - Model column names, types, nullability and defaults match the migration SQL.
+        - A CustomerPreference built without the new fields has allergies == [] (no shared mutable default) and calorie_target None.
+      test_scenarios:
+        - name: "model defaults are per-instance"
+          type: unit
+          expected: "separate list objects"
+    - id: T5
+      title: Persist new fields in repository whitelist
+      description: "Extend _extract_customer_preferences to pass allergies (list copy, default []) and calorie_target (default None); keep save_customer logging free of preference data."
+      depends_on: [T3, T4]
+      status: pending
+      files:
+        - path: app/repositories.py
+          action: edit
+          purpose: Whitelist new keys so they reach CustomerPreference(**prefs).
+          symbols: [CustomerRepository._extract_customer_preferences]
+      acceptance_criteria:
+        - Given allergies/calorie_target in the preferences dict, the returned dict includes them; when absent, defaults [] and None.
+        - No new log statement includes allergies or calorie_target.
+        - Existing keys' behaviour (days clamp, max_calories floor) is unchanged.
+      security_notes:
+        - "A09: do not log preferences; A03: values reach the DB only through ORM bound parameters."
+      test_scenarios:
+        - name: "extract with and without new keys"
+          type: unit
+          expected: "values or defaults"
+        - name: "save_customer with mock session builds CustomerPreference carrying new fields"
+          type: unit
+          expected: "attributes set"
+    - id: T6
+      title: Add schema, repository and route tests
+      description: "Create pytest tests for T3/T5 and an end-to-end route test through FastAPI TestClient with CustomerService patched; add httpx (required by TestClient, not currently in requirements.txt) as a pinned/bounded test dependency. First run the existing suite and record baseline status."
+      depends_on: [T3, T5]
+      status: pending
+      files:
+        - path: tests/schemas/__init__.py
+          action: create
+          purpose: Package marker matching tests/services/.
+        - path: tests/schemas/test_preference_schema.py
+          action: create
+          purpose: Schema validation tests (valid, boundary, malicious/oversized/malformed).
+        - path: tests/repositories/__init__.py
+          action: create
+          purpose: Package marker.
+        - path: tests/repositories/test_customer_repository.py
+          action: create
+          purpose: Whitelist and save_customer tests with mock session.
+        - path: tests/routes/__init__.py
+          action: create
+          purpose: Package marker.
+        - path: tests/routes/test_register_route.py
+          action: create
+          purpose: POST /api/v1/customers/register contract tests incl. log-leak check via caplog/loguru sink.
+        - path: requirements.txt
+          action: edit
+          purpose: Append httpx with a version bound next to the other test deps; verify TestClient works with the locked starlette 1.3.1/fastapi 0.141.1.
+      acceptance_criteria:
+        - New tests pass with the test_command; existing 5 service tests' status is recorded (pre-existing failures reported, not hidden).
+        - "Route test asserts 201 for legacy payload, 201 for payload with new fields (service receives them in preferences), 400 for invalid allergies/calorie_target."
+        - A test asserts allergies values do not appear in captured log output.
+      test_scenarios:
+        - name: "legacy payload without new fields"
+          type: integration
+          expected: "201 and service called with defaults"
+        - name: "payload with allergies and calorie_target"
+          type: integration
+          expected: "201 and values forwarded"
+        - name: "malformed allergies (string instead of list, 10k items, SQLi/XSS strings)"
+          type: security
+          expected: "400 with generic error body, no stack trace"
+        - name: "logs captured during request"
+          type: security
+          expected: "no allergy values present"
+    - id: T7
+      title: Document the API contract and deploy order
+      description: "Document the full request body (existing + new fields, ranges, defaults, normalisation rules, allergy vs *_free flags note), example payload, and 'run db-migration first' order in README.md (currently empty) and update docs/kb/database.md for the new columns."
+      depends_on: [T3, T4]
+      status: pending
+      files:
+        - path: README.md
+          action: edit
+          purpose: API contract, example request/response, deploy order, test command.
+        - path: docs/kb/database.md
+          action: edit
+          purpose: Record new customer_preferences columns and migration ownership.
+      acceptance_criteria:
+        - README lists every request attribute with type, default and limits, including the two new fields.
+        - README states the migration must be applied before deploying the app and names the db-migration revision.
+  out_of_scope:
+    - "Updating D:/llm-projects/postgres-mcp (get_customer_profile strict models/SQL), smoothie-email-subscription-service, smoothie-ai-generator to consume the new columns - confirm separately."
+    - "Changing global extra-field handling (extra='forbid') on request schemas."
+    - "Fixing existing defects: first_name/last_name 'string'/blank raising TypeError instead of a validation error; duplicate-email race returning 500; ORM/DDL drift."
+    - "Automatic mapping between allergies and nut_free/gluten_free/dairy_free/soy_free."
+    - "Echoing new fields in the 201 response; GET/PUT endpoints."
+  open_questions:
+    - "Is calorie_target the same as existing preferences.max_calories (per-smoothie cap) or a new, separate (e.g. daily) target? Plan assumes separate."
+    - "Allergies: free-text normalised list or a fixed enum/allow-list of allergens? Plan assumes bounded normalised strings. What are the limits and the calorie_target range?"
+    - "Storage: TEXT[] (assumed) vs JSONB vs normalised table?"
+    - "Migration home: db-migration repo (assumed) vs postgres-mcp/migrations? Who applies it and when relative to app deploy?"
+    - "Precedence when allergies conflict with the four *_free booleans (e.g. allergies=[peanut] but nut_free=false)?"
+    - "Should unknown fields be rejected (extra=forbid) so typos like 'allergy' are not silently dropped?"
+    - "Should the downstream services (postgres-mcp, email service, generator) be updated in a follow-up?"

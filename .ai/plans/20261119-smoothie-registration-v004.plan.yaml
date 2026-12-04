@@ -1,0 +1,378 @@
+plan:
+  id: 20261119-smoothie-registration-v004
+  title: Implement V004 allergy and calorie registration contract
+  goal: Add the approved calorie_target and allergy registration behavior, active-allergen
+    GET lookup, process-local cache fallback, shared transient database retry policy,
+    derived preference flags, and persisted join rows across FastAPI, Pydantic, service,
+    repository, and ORM layers.
+  created: 2026-11-19
+  status: implemented
+  approval: approved
+  context:
+    language: python
+    frameworks:
+    - fastapi
+    - pydantic
+    - sqlalchemy
+    - postgresql
+    standards:
+    - python
+    - fastapi
+    build_command: null
+    test_command: pytest
+    conventions:
+    - application code in app/
+    - tests in tests/
+    - Pydantic request and response schemas in app/schemas/
+    - SQLAlchemy ORM models in app/models/
+    - FastAPI routes in app/routes.py
+    - typed environment settings in app/config/config.py
+    - reuse repository/service layering and central exception handlers
+  assumptions:
+  - V004 migration 6cb7e1f2a4d9 is already applied at the target PostgreSQL head;
+    this plan does not edit migrations.
+  - ALLERGEN_CACHE_TTL_MINUTES is read at application startup and changes require
+    restart; default is 5.
+  - The shared DB retry policy uses 3 attempts with 1, 2, and 4 second waits or equivalent
+    exponential backoff and retries only transient operational/network failures.
+  risks:
+  - Deploying the application before V004 migration rollout can break startup or persistence.
+  - A process-local cache may diverge across application workers until its TTL expires.
+  - Settings validation must occur before startup so an invalid or non-positive TTL
+    cannot reach cache construction.
+  tasks:
+  - id: T1
+    title: Add approved V004 request validation
+    description: Make names required non-empty, enforce extra=forbid, validate nested
+      calorie_target min/max 100-3000 with min<=max, normalize allergy codes, and
+      reconcile legacy max_calories only when values agree.
+    depends_on: []
+    status: done
+    files:
+    - path: app/schemas/customer_schema.py
+      action: edit
+      purpose: Require non-blank customer names and forbid unknown request fields.
+      symbols:
+      - CustomerRegistrationSchema
+      - CleanStr
+    - path: app/schemas/preference_schema.py
+      action: edit
+      purpose: Add calorie_target and allergies while retaining deprecated max_calories
+        compatibility.
+      symbols:
+      - CustomerPreferencesSchema
+      - CalorieTargetSchema
+    acceptance_criteria:
+    - Blank or missing names and unknown fields return 400 validation responses.
+    - Invalid calorie ranges and conflicting legacy aliases are rejected; duplicate
+      allergy codes are de-duplicated.
+    security_notes:
+    - A03/A04: constrain Pydantic fields and reject unknown fields and out-of-range
+        calorie values server-side.
+    - A09: validation errors must not echo submitted allergy or health/safety values.
+    test_scenarios:
+    - name: registration schema rejects invalid names fields and calories
+      type: unit
+      expected: 400 validation response
+    - name: allergy codes are normalized and duplicated removed
+      type: unit
+      expected: normalized unique code list
+  - id: T2
+    title: Add V004 ORM and lookup contracts
+    description: Add Allergen mapping and the preference-allergen relationship, explicit
+      response schemas, and repository lookup methods while retaining existing repository
+      patterns.
+    depends_on: []
+    status: done
+    files:
+    - path: app/models/allergen.py
+      action: create
+      purpose: Map V004 allergens and UUID primary key.
+      symbols:
+      - Allergen
+    - path: app/models/preference.py
+      action: edit
+      purpose: Add min_calories and preference-allergen relationship.
+      symbols:
+      - CustomerPreference
+    - path: app/models/__init__.py
+      action: edit
+      purpose: Export Allergen.
+      symbols:
+      - Allergen
+    - path: app/schemas/preference_schema.py
+      action: edit
+      purpose: Add explicit allergen lookup response fields.
+      symbols:
+      - AllergenResponseSchema
+    acceptance_criteria:
+    - ORM mappings match V004 column names, UUID types, and cascade/restrict join
+      behavior.
+    - Lookup response exposes only code, display_name, sort_order, and is_active.
+    security_notes:
+    - A03: use ORM/bound queries for all allergen lookups; never interpolate submitted
+        codes.
+    - A02: response schemas must not expose ORM internals or customer data.
+    test_scenarios:
+    - name: ORM mappings and join relationships
+      type: integration
+      expected: preference-allergen join creates and cascades as specified
+  - id: T3
+    title: Configure cache and shared DB retry policy
+    description: Read ALLERGEN_CACHE_TTL_MINUTES in typed startup settings, default
+      it to 5, and validate a positive integer before startup. Extract one shared
+      Tenacity-compatible retry policy for registration and allergen lookup with 3
+      attempts and 1/2/4-second exponential waits.
+    depends_on: []
+    status: done
+    files:
+    - path: app/config/config.py
+      action: edit
+      purpose: Add positive-integer cache TTL settings and preserve existing DB retry
+        settings with approved defaults.
+      symbols:
+      - Settings
+    - path: app/database.py
+      action: edit
+      purpose: Provide shared transient database exception classification and retry
+        primitives used by both operations.
+      symbols:
+      - DatabaseManager
+    - path: app/services.py
+      action: edit
+      purpose: Apply the shared retry policy to registration and allergen lookup flows.
+      symbols:
+      - CustomerService
+    - path: .env
+      action: edit
+      purpose: Set cache TTL and approved shared retry defaults
+      symbols:
+      - ALLERGEN_CACHE_TTL_MINUTES
+      - DB_RETRY_ATTEMPTS
+    acceptance_criteria:
+    - Missing TTL defaults to 5; zero, negative, or non-integer TTL fails startup
+      validation.
+    - Both registration and active-allergen lookup retry at most 3 attempts with 1/2/4-second
+      waits.
+    - Retry is limited to transient DB/network exceptions; validation and unknown
+      allergen outcomes fail immediately.
+    security_notes:
+    - A05/A09: settings are validated from the environment and retry exhaustion does
+        not expose database details or personal/allergy data.
+    test_scenarios:
+    - name: cache TTL startup validation
+      type: unit
+      expected: 5 default and invalid positive-integer values fail startup
+    - name: shared policy retries transient failures
+      type: integration
+      expected: both flows retry transient errors once per approved wait and stop
+        after 3 attempts
+    - name: non-transient failures do not retry
+      type: unit
+      expected: validation and unknown-allergen errors fail immediately
+  - id: T4
+    title: Implement process-local allergen cache fallback
+    description: Add a thread-safe process-local read-through TTL cache measured in
+      minutes, and on cache failure or miss query PostgreSQL through the repository
+      with shared retries.
+    depends_on:
+    - T2
+    - T3
+    status: done
+    files:
+    - path: app/allergen_cache.py
+      action: create
+      purpose: Provide process-local TTL cache, hit/miss behavior, invalidation seam,
+        and thread safety.
+      symbols:
+      - AllergenCache
+    - path: app/repositories.py
+      action: edit
+      purpose: Add ordered active-allergen lookup and code lookup methods.
+      symbols:
+      - CustomerRepository.get_active_allergens
+      - CustomerRepository.get_allergens_by_codes
+    acceptance_criteria:
+    - Cache is process-local and expires using ALLERGEN_CACHE_TTL_MINUTES after startup.
+    - Cache failure or miss falls back to DB lookup and successful DB data can repopulate
+      cache.
+    - GET returns an empty active list as 200 rather than 404.
+    security_notes:
+    - A03: repository queries use ORM/bound parameters and never interpolate allergen
+        codes.
+    - A02/A09: cache public lookup metadata only and never cache or log health/safety
+        allergy submissions.
+    test_scenarios:
+    - name: cache hit miss expiry and failure fallback
+      type: unit
+      expected: hit avoids DB, expiry/miss/failure queries DB and fallback succeeds
+    - name: empty active allergen list
+      type: integration
+      expected: 200 with an empty list
+  - id: T5
+    title: Validate allergies and derive preference flags
+    description: Validate normalized submitted codes against active database codes
+      and derive nut_free, gluten_free, dairy_free, and soy_free only from approved
+      mappings.
+    depends_on:
+    - T1
+    - T4
+    status: done
+    files:
+    - path: app/services.py
+      action: edit
+      purpose: Integrate active-allergen validation and derived flag normalization
+        in registration.
+      symbols:
+      - CustomerService.register_customer
+    - path: app/exceptions/custom_exceptions.py
+      action: edit
+      purpose: Define domain error for unknown or inactive allergens.
+      symbols:
+      - InvalidAllergenException
+    - path: app/exception_handler.py
+      action: edit
+      purpose: Map invalid allergens to generic 400 and transient exhaustion to 503.
+      symbols:
+      - register_exception_handlers
+    acceptance_criteria:
+    - Unknown or inactive codes return 400 before persistence and trigger no retry.
+    - peanut/tree_nut derive nut_free, wheat_gluten derives gluten_free, milk derives
+      dairy_free, and soy derives soy_free.
+    - Submitted or derived allergy details never appear in generic HTTP errors or
+      logs.
+    security_notes:
+    - A04/A09: server-authoritative lookup and flag derivation; do not trust client
+        flags or log allergy values.
+    test_scenarios:
+    - name: unknown and inactive allergen codes
+      type: unit
+      expected: 400 with generic detail and no retry
+    - name: approved allergen flag derivation
+      type: unit
+      expected: only mapped flags become true
+  - id: T6
+    title: Persist calorie targets and de-duplicated join rows
+    description: Map calorie_target min/max to min_calories/max_calories, preserve
+      legacy max_calories fallback, and attach server-validated allergen ORM objects
+      in the existing atomic transaction.
+    depends_on:
+    - T2
+    - T5
+    status: done
+    files:
+    - path: app/repositories.py
+      action: edit
+      purpose: Extract calorie values and create unique preference-allergen relationships
+        atomically.
+      symbols:
+      - CustomerRepository.save_customer
+      - CustomerRepository._extract_customer_preferences
+    acceptance_criteria:
+    - Calorie target maps to both preference columns and legacy fallback remains accepted
+      only as approved.
+    - One join row is created per de-duplicated active allergen; empty allergies create
+      no joins.
+    - Transaction rollback removes the complete registration on any persistence failure.
+    security_notes:
+    - A03/A04: persist only server-returned active allergen IDs and preserve transaction
+        boundaries.
+    test_scenarios:
+    - name: calorie and join persistence
+      type: integration
+      expected: min/max columns and unique join pairs match validated input
+    - name: registration transaction rollback
+      type: integration
+      expected: no partial customer preference or join rows remain
+  - id: T7
+    title: Expose GET active-allergen lookup
+    description: Add GET /api/v1/allergens to the existing APIRouter and route it
+      through service/repository/cache behavior with approved exception semantics.
+    depends_on:
+    - T4
+    status: done
+    files:
+    - path: app/routes.py
+      action: edit
+      purpose: Add thin active-allergen lookup route and retain registration routing
+        behavior.
+      symbols:
+      - list_active_allergens
+    - path: app/services.py
+      action: edit
+      purpose: Implement lookup service flow and shared retry behavior.
+      symbols:
+      - CustomerService.get_active_allergens
+    - path: README.md
+      action: edit
+      purpose: Document direct allergen lookup and V004 registration contract
+      symbols: []
+    acceptance_criteria:
+    - GET returns 200 ordered active-only rows, including an empty active list.
+    - DB unavailable or timeout returns 503 after 3 attempts; unexpected DB/query
+      error returns 500 generic; cache failure falls back to DB.
+    - Cache failure, DB errors, and unexpected errors never expose internal details
+      or personal/allergy health-safety data.
+    security_notes:
+    - A09: generic 500/503 responses; log operational identifiers only if they cannot
+        reveal request allergy values.
+    test_scenarios:
+    - name: GET active list success and cache behavior
+      type: e2e
+      expected: 200 ordered active-only payload or empty list
+    - name: GET DB unavailable timeout
+      type: security
+      expected: 503 only after retry exhaustion
+    - name: GET unexpected DB query error
+      type: security
+      expected: 500 generic response
+  - id: T8
+    title: Add focused registration and lookup tests
+    description: Cover schema, ORM, repository, cache, service retry, route success,
+      503, 500, cache fallback, and registration persistence scenarios without changing
+      unrelated source behavior.
+    depends_on:
+    - T1
+    - T2
+    - T3
+    - T4
+    - T5
+    - T6
+    - T7
+    status: done
+    files:
+    - path: tests/test_registration_schemas.py
+      action: create
+      purpose: Test names, extra fields, calorie aliases, ranges, and de-duplication.
+      symbols: []
+    - path: tests/test_routes.py
+      action: create
+      purpose: Test registration and GET exception and success contracts.
+      symbols: []
+    - path: tests/test_customer_repository.py
+      action: create
+      purpose: Test join persistence and ordered active lookup.
+      symbols: []
+    - path: tests/test_allergen_cache.py
+      action: create
+      purpose: Test minutes TTL, hit, miss, expiry, and cache failure fallback.
+      symbols: []
+    - path: tests/services/test_customer_service.py
+    - path: pyproject.toml
+      action: edit
+      purpose: Declare HTTP TestClient transport required by FastAPI route tests.
+      symbols: []
+      action: edit
+      purpose: Cover shared retries, unknown allergens, and derived flags.
+      symbols:
+      - test_register_customer_success
+    acceptance_criteria:
+    - Named success and exception scenarios are covered at their appropriate unit,
+      integration, e2e, or security test level.
+    - pytest exits successfully for the relevant suite with existing registration
+      retry intent preserved.
+  out_of_scope:
+  - V004 migration authoring or rollback changes.
+  - Database backfill of existing preference rows.
+  - Shared/distributed cache infrastructure or cache invalidation API.
+  - Authentication or authorization changes.

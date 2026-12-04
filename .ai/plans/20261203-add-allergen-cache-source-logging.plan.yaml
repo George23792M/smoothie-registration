@@ -1,0 +1,73 @@
+plan:
+  id: 20261203-add-allergen-cache-source-logging
+  title: Add allergen cache source Loguru statements
+  goal: Make active-allergen retrieval explicitly report cache hits, cache misses or read failures, and successful database fallback retrieval without logging payload data.
+  created: 2026-12-03
+  status: done
+  context:
+    language: python
+    frameworks: [fastapi]
+    standards: [python, fastapi]
+    build_command: "uv sync"
+    test_command: "python -m pytest tests/services/test_customer_service.py tests/test_allergen_cache.py -q"
+    conventions: ["application code in app/", "pytest tests in tests/", "Loguru is configured in main.py", "service logic owns cache read-through behavior"]
+  assumptions:
+    - "The requested logging change belongs in app/services.py; app/routes.py and app/allergen_cache.py need no behavioral change."
+    - "Loguru can be tested from app.services.logger via patching or a temporary sink."
+  risks:
+    - "Overly detailed log messages could expose allergen or customer data even though this lookup is not customer-specific."
+    - "An exact log-format assertion may couple tests to punctuation or wording unnecessarily."
+  tasks:
+    - id: T1
+      title: Add cache source Loguru statements
+      description: Update CustomerService cache read-through flow to log a cache hit, a cache miss, and database retrieval success after a miss or cache-read failure; retain existing cache read/write warning behavior and avoid payload or database details.
+      depends_on: []
+      status: done
+      files:
+        - path: app/services.py
+          action: edit
+          purpose: Clarify active-allergen retrieval source at hit, miss, and database-success boundaries.
+          symbols: [CustomerService.get_active_allergens, CustomerService._read_cache, CustomerService._load_active_allergens]
+      acceptance_criteria:
+        - "A non-None cache result emits an explicit cache-hit Loguru statement and returns without repository access."
+        - "A cache miss or cache read failure reaches the database path and emits one explicit miss/fallback statement plus database retrieval success after repository conversion."
+        - "Log messages contain no allergen payload, customer data, exception details, or secrets."
+      security_notes:
+        - "A09: emit only fixed source-status messages and aggregate or non-sensitive result counts, not payloads or exception text."
+      test_scenarios:
+        - name: cache hit log and database skip
+          type: unit
+          expected: cache-hit message is emitted; repository lookup is not called
+        - name: cache read payload exclusion
+          type: security
+          expected: hit/miss/failure logs contain neither allergen payload values nor cache exception text
+        - name: database success after cache fallback
+          type: regression
+          expected: repository payload is converted and cached, and database-success log is emitted after conversion
+        - name: cache miss database retrieval log
+          type: unit
+          expected: cache-miss message and database-success message are emitted; cache is repopulated
+        - name: cache read failure fallback log
+          type: unit
+          expected: existing fallback warning and database-success message are emitted without logging cache exception details
+    - id: T2
+      title: Add focused cache logging tests
+      description: Extend tests/services/test_customer_service.py with focused assertions for cache hit, cache miss, and cache read-failure logging while preserving repository call and cache behavior checks.
+      depends_on: [T1]
+      status: done
+      files:
+        - path: tests/services/test_customer_service.py
+          action: edit
+          purpose: Validate source-specific Loguru statements and database/cache control flow.
+          symbols: [test_cache_hit_skips_database, test_cache_miss_falls_back_to_database, test_cache_failure_falls_back_to_database]
+      acceptance_criteria:
+        - "Each of hit, miss, and read-failure paths has a named test asserting the intended source message."
+        - "Tests assert no payload or cache exception text is included in captured log output."
+        - "Focused cache and customer-service tests pass in the project environment."
+      test_scenarios:
+        - name: focused service log assertions
+          type: unit
+          expected: hit, miss, and fallback database-success statements are each covered
+        - name: existing cache behavior regression
+          type: unit
+          expected: cache TTL, invalidation, hit, miss, and repopulation tests remain passing

@@ -4,27 +4,51 @@
 
 ```mermaid
 flowchart TD
-    Main["main.py: settings, logging, FastAPI app"] --> Router["API router mounted at /api/v1"]
-    Main --> Handlers["Exception handlers"]
+    Main[main.py: settings, logging, FastAPI app] --> Router[Router mounted at /api/v1]
+    Main --> Handlers[Exception handlers]
     Client --> Router
-    Router --> Schema["CustomerRegistrationSchema validation"]
-    Schema --> Service["CustomerService.register_customer"]
-    Service --> Tx["DatabaseManager.transaction"]
-    Tx --> Repo["CustomerRepository"]
-    Repo --> DB["PostgreSQL via SQLAlchemy"]
-    Router --> Response["Success response"]
-    Handlers --> Error["Mapped error response"]
+    Router --> Schema[CustomerRegistrationSchema validation]
+    Schema --> Service[CustomerService.register_customer]
+    Service --> Tx[DatabaseManager.transaction]
+    Tx --> Repo[CustomerRepository.save_customer]
+    Repo --> DB[PostgreSQL via SQLAlchemy]
+    Router --> Response[Success response]
+    Handlers --> Error[Mapped error response]
 ```
 
-`main.py` loads settings, configures logging, creates the FastAPI application, registers custom exception handlers, and mounts the API router under `/api/v1`. Running `main.py` directly starts Uvicorn on port 5000.
+main.py creates the FastAPI app and mounts app/routes.py under /api/v1. The registration route accepts CustomerRegistrationSchema, calls model_dump(), and delegates to CustomerService. The service performs email duplicate checking and repository persistence in one transaction.
 
-The router exposes `GET /api/v1/health` and `POST /api/v1/customers/register`. The registration endpoint accepts a `CustomerRegistrationSchema`, converts the validated Pydantic object to a dictionary, and calls `CustomerService.register_customer`. The service opens a database transaction, checks whether the email already exists, and either raises the duplicate-customer exception or asks the repository to create the customer, subscription, preferences, and workflow run. The database context commits when the service exits successfully and rolls back on an exception. The route wraps the resulting IDs in its success response.
+## Existing conventions
 
-The service retries only `TransientDatabaseException`, with attempt count and exponential wait values supplied by settings. It converts operational/interface/timeout-like errors into that retryable exception. Duplicate customers are re-raised unchanged; other errors are wrapped as `ServiceException`. Registered HTTP handlers map duplicate customer to 409, request validation to 400, and `ServiceException` to 500. Other unhandled errors are not explicitly mapped by this custom handler module.
+- Layering is route -> Pydantic schema -> service -> repository -> SQLAlchemy model.
+- Repository persistence creates Customer, Subscription, CustomerPreference, and WorkflowRun in one SQLAlchemy session.
+- The service is retried on transient database exceptions using Tenacity settings.
+- Duplicate email, request validation, and service exceptions are translated by registered HTTP handlers.
+- Existing preference fields include profile_name, days, min_calories, max_calories, nut_free, gluten_free, dairy_free, and soy_free.
+- Allergies are persisted as ORM rows through the `customer_preference_allergens` association and `CustomerPreference.allergens`.
+- The current Pydantic schema bidirectionally synchronizes allergy labels and four booleans before server validation; this convention is a verified change target, not a canonical design.
+- Legacy preference booleans are accepted/extracted by CustomerRepository._extract_customer_preferences; max_calories has a repository floor of 100 but the Pydantic schema constrains it to 100-3000.
+- Service tests mock the database/repository and verify success, retry, integrity, and unexpected-error behavior.
+- Schema tests cover required names/email, extra fields, calorie bounds and alias reconciliation, and allergen normalization.
+- Route tests cover validation 400 behavior and allergen lookup responses.
+- Repository tests cover preference extraction and unique allergen join attachment.
 
-## Contract and persistence caveat
+## Change touchpoints (evidence only)
 
-The request schema allows `first_name` and `last_name` to be absent/null and allows `end_date` to be omitted. The ORM model declares customer first and last names non-nullable and subscription end date non-nullable. A request accepted by Pydantic may therefore fail during persistence and surface through the service error path. This mismatch is visible in the schema and ORM declarations; actual database behavior was not exercised.
+- Request contract: app/schemas/customer_schema.py:CustomerRegistrationSchema, app/schemas/preference_schema.py:CustomerPreferencesSchema.
+- Persistence: app/repositories.py:CustomerRepository.save_customer and _extract_customer_preferences.
+- Lookup route: app/routes.py:list_active_allergens.
+- Allergen model/join/cache: app/models/allergen.py:Allergen, app/models/preference.py:customer_preference_allergens, app/repositories.py:CustomerRepository, app/allergen_cache.py:AllergenCache.
+- Database: ORM maps the lookup/join/min-calorie structures; migration revision and DDL are not present in the target repository.
 
-Sources: `main.py`, `app/routes.py`, `app/schemas/customer_schema.py`, `app/schemas/preference_schema.py`, `app/services.py`, `app/repositories.py`, `app/database.py`, `app/exception_handler.py`, `app/models/customer.py`, `app/models/subscription.py`, `app/models/preference.py`, `app/models/workflowruns.py`
-Verified: 2026-11-03
+## Known caveats
+
+- first_name and last_name are required, nonblank strings in Pydantic and non-nullable in Customer.
+- Pydantic makes start_date and end_date optional, while Subscription.start_date and Subscription.end_date have database schema constraints that differ.
+- Registration currently has no Pydantic check that start_date precedes end_date.
+- The ORM maps min_calories as nullable; no target-repository migration or database constraint evidence establishes ranges or defaults.
+- Active allergen codes are not enumerated in target-repository migration evidence; lookup is server-validated by querying the `allergens` table.
+- Existing nut_free/gluten_free/dairy_free/soy_free flags are currently client-influenced by Pydantic synchronization and later overwritten by service derivation for supported server codes.
+
+Sources: main.py, app/routes.py, app/schemas/, app/services.py, app/repositories.py, app/models/, app/exception_handler.py, tests/
+Verified: 2026-12-04

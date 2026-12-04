@@ -1,0 +1,129 @@
+plan:
+  id: 20261204-fix-registration-allergen-canonicalization
+  title: Fix registration allergen canonicalization
+  goal: Make server-validated canonical allergen codes the sole source for allergy joins and derived preference booleans while preserving deprecated legacy boolean request fields and existing preference columns.
+  created: 2026-12-04
+  status: done
+  context:
+    language: python
+    frameworks: [fastapi]
+    standards: [python, fastapi]
+    build_command: "python -m uvicorn main:app --reload"
+    test_command: "python -m pytest"
+    conventions:
+      - "route -> Pydantic schema -> service -> repository -> SQLAlchemy"
+      - "source code in app/schemas/, app/services.py, and app/repositories.py"
+      - "tests in tests/ and tests/services/"
+      - "server-validated Allergen ORM rows are attached through customer_preference_allergens"
+      - "requirements.txt is already present; no dependency generation task is needed"
+  assumptions:
+    - "Canonical active codes are peanut, tree_nut, wheat_gluten, milk, and soy."
+    - "Legacy nut_free, gluten_free, dairy_free, and soy_free fields remain accepted for compatibility but are deprecated and ignored as input."
+    - "No database migration or removal of existing preference boolean columns is in scope."
+    - "Stack coding-standard files were not available at the requested standard locations, so the implementation will follow the project's existing FastAPI/Pydantic conventions."
+  risks:
+    - "Legacy clients that previously set booleans may receive false preference columns until they submit canonical allergy codes; this is intentional compatibility deprecation behavior."
+    - "An active allergy code may be unknown to the canonical derivation mapping; it must remain join-valid while only its category-specific boolean stays false unless a mapping exists."
+  tasks:
+    - id: T1
+      title: Remove Pydantic allergy and boolean synchronization
+      description: Edit app/schemas/preference_schema.py to remove AllergenRule and ALLERGEN_RULES, remove dataclass/ClassVar imports, remove sync_allergies_and_flags, and retain only normalization/deduplication in the existing allergy field validator. Keep all four legacy booleans as known fields marked deprecated; do not add labels or mutate allergy codes from boolean values.
+      depends_on: []
+      status: done
+      files:
+        - path: app/schemas/preference_schema.py
+          action: edit
+          purpose: Establish canonical-only allergy normalization and a deprecated ignored-boolean compatibility contract.
+          symbols: [CustomerPreferencesSchema, normalize_allergies, reconcile_legacy_max]
+      acceptance_criteria:
+        - "Allergies are trimmed, lowercased, and deduplicated without adding canonical display-label aliases."
+        - "A legacy true boolean cannot alter allergies or add a label; all four booleans remain known, deprecated input fields."
+        - "AllergenRule, ALLERGEN_RULES, and sync_allergies_and_flags are absent from public Pydantic behavior."
+      test_scenarios:
+        - name: nut_free alone does not add a label
+          type: unit
+          expected: normalized allergies remain []
+        - name: canonical allergies remain normalized
+          type: unit
+          expected: duplicate mixed-case canonical strings normalize and deduplicate
+    - id: T2
+      title: Make service registration derive booleans only from canonical validation
+      description: Edit app/services.py so _validated_allergens remains the gate for active rows and _derive_flags overwrites all four preference booleans only from canonical codes from validated allergies, never from client boolean values or display labels. Preserve the existing empty-list success behavior and InvalidAllergenException failure for unknown or inactive codes.
+      depends_on: [T1]
+      status: done
+      files:
+        - path: app/services.py
+          action: edit
+          purpose: Enforce canonical server validation and derived compatibility columns.
+          symbols: [register_customer, _validated_allergens, _derive_flags]
+      acceptance_criteria:
+        - "Empty allergies with nut_free=true succeeds and produces nut_free=false without creating any allergy join."
+        - "Canonical peanut or tree_nut derives nut_free=true; wheat_gluten, milk, and soy derive their matching booleans."
+        - "Unknown or inactive canonical-like codes raise InvalidAllergenException before repository save."
+      security_notes:
+        - "A01/A04: reject or exclude any submitted code not present as an active server row; never use display names or client booleans for authorization or join membership."
+        - "A03: keep SQLAlchemy bound parameter lookups and generic 400 error handling."
+      test_scenarios:
+        - name: legacy flag-only request is ignored
+          type: integration
+          expected: all persisted booleans are false and no allergens are attached
+        - name: canonical mix derives all flags
+          type: unit
+          expected: nut, gluten, dairy, and soy flags are true
+        - name: unknown or inactive allergy is rejected
+          type: security
+          expected: InvalidAllergenException occurs before save
+    - id: T3
+      title: Enforce repository compatibility with derived values
+      description: Edit app/repositories.py compatibility extraction only as needed so existing ORM columns remain populated from service-derived preferences and client booleans are never independently read as canonical join or allergy data. Keep _allergens as the sole join-membership payload and do not add or alter migrations or model columns.
+      depends_on: [T2]
+      status: done
+      files:
+        - path: app/repositories.py
+          action: edit
+          purpose: Preserve preference column persistence without allowing client booleans or labels to control allergens.
+          symbols: [save_customer, _extract_customer_preferences]
+      acceptance_criteria:
+        - "The repository attaches only list entries in data._allergens to customer_preference_allergens."
+        - "Repository extraction cannot treat legacy boolean fields as allergy join membership."
+        - "Existing customer preference boolean columns remain populated and no migration or ORM column removal is introduced."
+      test_scenarios:
+        - name: repository ignores legacy booleans
+          type: integration
+          expected: legacy booleans do not add join rows
+        - name: server validated row is attached once
+          type: unit
+          expected: the preference allergens list contains only the unique ORM row
+    - id: T4
+      title: Add focused allergen canonicalization regression tests
+      description: Extend tests/test_registration_schemas.py, tests/services/test_customer_service.py, and tests/test_customer_repository.py as needed to cover deprecated boolean behavior, canonical derivation, empty-allergy flag-only payloads, unknown/inactive rejection, and join compatibility. Add a route-level regression only if the existing generic 400 test can be extended for an unknown active-allergen payload.
+      depends_on: [T1, T2, T3]
+      status: done
+      files:
+        - path: tests/test_registration_schemas.py
+          action: edit
+          purpose: Verify normalization and removal of boolean-to-label synchronization.
+          symbols: [test_duplicate_and_mixed_case_allergies_are_normalized]
+        - path: tests/services/test_customer_service.py
+          action: edit
+          purpose: Verify service validation and canonical flag derivation.
+          symbols: [test_derived_allergy_flags, test_unknown_allergen_fails_before_persistence]
+        - path: tests/test_customer_repository.py
+          action: edit
+          purpose: Verify join and legacy-column compatibility boundaries.
+          symbols: [test_save_customer_attaches_unique_allergen_orm_objects]
+        - path: tests/test_routes.py
+          action: edit
+          purpose: Verify the HTTP-facing invalid-allergen contract remains generic 400 when needed.
+          symbols: [test_registration_validation_returns_generic_400]
+      acceptance_criteria:
+        - "Tests prove nut_free=true alone leaves allergies empty and does not trigger canonical invalidity."
+        - "Tests prove canonical peanut and a canonical mix derive the expected booleans and an inactive or unknown code remains 400."
+        - "Tests prove legacy flag-only payloads create no invalid allergens and repository join membership is unchanged."
+      test_scenarios:
+        - name: complete canonicalization regression suite
+          type: unit
+          expected: schema and repository tests pass
+        - name: registration canonicalization suite
+          type: integration
+          expected: service and route tests pass with generic validation failures
